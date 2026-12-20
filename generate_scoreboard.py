@@ -9,6 +9,7 @@ Options:
 """
 import subprocess
 import os
+import re
 import signal
 import shutil
 import sys
@@ -50,6 +51,10 @@ TIMEOUT = 30
 STREAM_STALL_TIMEOUT = 30
 # watchdog: leave ffmpeg time to connect to the RTMP server after a (re)start
 STREAM_STARTUP_GRACE = 60
+# ffmpeg gives up (and gets restarted) if the camera sends nothing for that many seconds
+RTSP_TIMEOUT = 10
+# grace period between SIGTERM and SIGKILL when stopping ffmpeg
+FFMPEG_STOP_TIMEOUT = 5
 HOME_NAME = 'home'
 AWAY_NAME = 'away'
 BASE_URL = 'https://game.wbsc.org/gamedata'
@@ -258,6 +263,28 @@ FONT_SIZE_LINEUP_HEADER = 60
 FONT_SIZE_LINEUP_LABEL = 30
 
 
+def mask_secrets(text):
+    """Hide the camera credentials (rtsp://user:pass@) and the RTMP stream keys."""
+    text = re.sub(r'(rtsps?://)[^@/\s]+@', r'\1***@', text)
+    return re.sub(r'(rtmps?://\S+/)[^/\s]+', r'\1***', text)
+
+
+def stop_process(proc, name='FFmpeg'):
+    """Stop a subprocess for good: SIGTERM, then SIGKILL if it hangs, and reap it.
+
+    Returns True if the process was still running."""
+    if not proc or proc.poll() is not None:
+        return False
+    proc.terminate()
+    try:
+        proc.wait(timeout=FFMPEG_STOP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        logger.warning('%s did not stop after SIGTERM, killing it', name)
+        proc.kill()
+        proc.wait()
+    return True
+
+
 def hex2rgb(hex_color):
     if not hex_color:
         return False
@@ -423,6 +450,8 @@ class Game:
         self.stream_proc = None
         self.game_started = False
         self.force_end = False
+        self.cleaned_up = False
+        self.restarting = False
         self.stream_restart_count = None
         self.progress_file = os.path.join(WORKING_DIR, 'ffmpeg-progress.log')
         self.last_progress = -1
@@ -859,6 +888,9 @@ class Game:
             '-re',
             '-thread_queue_size', '512',
             '-rtsp_transport', 'tcp',
+            # without it ffmpeg waits forever (tcp timeout=0) when the camera
+            # stops sending: abort instead so loop_check_stream restarts it
+            '-timeout', str(RTSP_TIMEOUT * 1000000),
             '-i', INPUT_CAMERA_STREAM_FIELD1 if self.game_info.get('camera') == 'camera1' else INPUT_CAMERA_STREAM_FIELD2,
             '-f', 'image2',
             '-framerate', '3',
@@ -889,7 +921,7 @@ class Game:
         self.last_progress_time = time.time()
         self.stream_started_at = time.time()
         main_command = command + ['-progress', self.progress_file, f'{MAIN_STREAM}']
-        logger.info('FFMPEG Command: %s', ' '.join(main_command))
+        logger.info('FFMPEG Command: %s', mask_secrets(' '.join(main_command)))
         self.stream_proc = subprocess.Popen(main_command, stdin=subprocess.PIPE, stderr=self.logfile or subprocess.STDOUT, universal_newlines=True)
         if BACKUP_STREAM and not restart:
             self.backup_proc = subprocess.Popen(command + [f'{BACKUP_STREAM}'], stdin=subprocess.PIPE, stderr=self.logfile or subprocess.STDOUT, universal_newlines=True)
@@ -904,18 +936,45 @@ class Game:
           /game/current_score when the YouTube API reports that the bound
           live stream is no longer receiving data.
         """
-        # detach the proc first so loop_check_stream does not also restart it
-        proc, self.stream_proc = self.stream_proc, None
-        if proc and proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        self.initialize_stream(restart=True)
+        if self.restarting:
+            return
+        self.restarting = True
+        try:
+            # detach the proc first so loop_check_stream does not also restart it
+            proc, self.stream_proc = self.stream_proc, None
+            stop_process(proc)
+            if self.force_end:
+                return
+            self.initialize_stream(restart=True)
+        except Exception:
+            # stream_proc stays None: loop_check_stream will try again
+            logger.exception('Could not restart FFmpeg')
+            self.stream_started_at = time.time()
+        finally:
+            self.restarting = False
+
+    def read_progress_frame(self):
+        """Last `frame=` value written by ffmpeg to the progress file, -1 if unknown."""
+        try:
+            with open(self.progress_file, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 4096))
+                tail = f.read().decode('ascii', 'replace')
+        except OSError:
+            return -1
+        frames = re.findall(r'^frame=(\d+)', tail, re.MULTILINE)
+        return int(frames[-1]) if frames else -1
 
     def loop_check_stream(self):
         while True:
             if self.force_end:
                 break
-            if self.stream_proc:
+            if self.stream_proc is None:
+                # a previous restart failed to spawn ffmpeg: try again
+                if not self.restarting and time.time() - self.stream_started_at > 5:
+                    logger.info('No FFmpeg process running, starting it')
+                    self.restart_stream()
+            else:
                 retcode = self.stream_proc.poll()
                 if retcode is not None:
                     # also restart on exit code 0: a "clean" exit in the middle of
@@ -925,11 +984,10 @@ class Game:
                 elif time.time() - self.stream_started_at > STREAM_STARTUP_GRACE:
                     # watchdog: after a connection loss ffmpeg often survives in a
                     # frozen state (TCP retransmits silently, rtbufsize absorbs)
-                    # without ever exiting; detect it via the progress file
-                    try:
-                        progress = os.path.getsize(self.progress_file)
-                    except OSError:
-                        progress = -1
+                    # without ever exiting; detect it via the progress file.
+                    # Watch the frame counter, not the file size: a frozen ffmpeg
+                    # keeps writing progress blocks with the same frame= value
+                    progress = self.read_progress_frame()
                     if progress != self.last_progress:
                         self.last_progress = progress
                         self.last_progress_time = time.time()
@@ -972,30 +1030,50 @@ class Game:
 
     def loop_main(self):
         start = int(time.time() * 1000)
-        self.make_overlay()
+        try:
+            self.make_overlay()
+        except Exception:
+            logger.exception('Could not generate the initial overlay')
         time.sleep(10)
         end_time = None
         while True:
             if self.force_end:
                 break
-            if not self.game_started:
-                self.init_game()
-                logger.info('Game has not started yet, waiting 30s then retrying')
-                time.sleep(30)
-                continue
-            logger.info('Play %s', self.current_play)
-            if self.inning == 'F':
-                if self.mode == 'replay':
-                    self.force_end = True
-                if not end_time:
-                    end_time = time.time()
-                elif time.time() - end_time > 120:
-                    self.force_end = True
-            else:
-                end_time = None
-            if self.mode == 'replay' and self.replay_mode == 'realtime':
-                current_time = self.beginning + (int(time.time() * 1000) - start)
-                while self.play_time < current_time:
+            # never let an error (WBSC answering garbage, network loss, overlay
+            # rendering...) kill this greenlet: the overlay would stop updating
+            # and, as cleanup() is called from here, ffmpeg would survive the end
+            # of the game
+            try:
+                if not self.game_started:
+                    self.init_game()
+                    logger.info('Game has not started yet, waiting 30s then retrying')
+                    time.sleep(30)
+                    continue
+                logger.info('Play %s', self.current_play)
+                if self.inning == 'F':
+                    if self.mode == 'replay':
+                        self.force_end = True
+                    if not end_time:
+                        end_time = time.time()
+                    elif time.time() - end_time > 120:
+                        self.force_end = True
+                else:
+                    end_time = None
+                if self.mode == 'replay' and self.replay_mode == 'realtime':
+                    current_time = self.beginning + (int(time.time() * 1000) - start)
+                    while self.play_time < current_time:
+                        data = self.session.get(PLAY_URL % (self.id, self.current_play), headers=HEADERS, timeout=TIMEOUT)
+                        try:
+                            data = data.json()
+                        except Exception:
+                            self.current_play += 1
+                            continue
+                        self.update_game(data)
+                        logger.info('Play %s', self.current_play)
+                        self.make_overlay()
+                        self.current_play += 1
+                    time.sleep(0.5)
+                elif self.mode == 'replay' and self.replay_mode == 'sequence':
                     data = self.session.get(PLAY_URL % (self.id, self.current_play), headers=HEADERS, timeout=TIMEOUT)
                     try:
                         data = data.json()
@@ -1003,54 +1081,54 @@ class Game:
                         self.current_play += 1
                         continue
                     self.update_game(data)
-                    logger.info('Play %s', self.current_play)
                     self.make_overlay()
                     self.current_play += 1
-                time.sleep(0.5)
-            elif self.mode == 'replay' and self.replay_mode == 'sequence':
-                data = self.session.get(PLAY_URL % (self.id, self.current_play), headers=HEADERS, timeout=TIMEOUT)
-                try:
-                    data = data.json()
-                except:
-                    self.current_play += 1
-                    continue
-                self.update_game(data)
-                self.make_overlay()
-                self.current_play += 1
-                time.sleep(2)
-            elif self.mode == 'live':
-                last_play = self.session.get(LATEST_PLAY_URL % self.id, headers=HEADERS, timeout=TIMEOUT)
-                last_play = int(last_play.json())
-                if self.current_play == last_play:
-                    time.sleep(1)
-                    continue
-                self.current_play = last_play
-                data = self.session.get(PLAY_URL % (self.id, last_play), headers=HEADERS, timeout=TIMEOUT)
-                try:
-                    data = data.json()
-                except:
-                    continue
-                self.update_game(data)
-                self.make_overlay()
-                time.sleep(3)
+                    time.sleep(2)
+                elif self.mode == 'live':
+                    last_play = self.session.get(LATEST_PLAY_URL % self.id, headers=HEADERS, timeout=TIMEOUT)
+                    last_play = int(last_play.json())
+                    if self.current_play == last_play:
+                        time.sleep(1)
+                        continue
+                    self.current_play = last_play
+                    data = self.session.get(PLAY_URL % (self.id, last_play), headers=HEADERS, timeout=TIMEOUT)
+                    try:
+                        data = data.json()
+                    except Exception:
+                        continue
+                    self.update_game(data)
+                    self.make_overlay()
+                    time.sleep(3)
+            except Exception:
+                logger.exception('Error in the main loop (play %s), retrying in 5s', getattr(self, 'current_play', None))
+                time.sleep(5)
         self.cleanup()
         if config.has_option('baseball', 'end_file'):
             logger.info("Starting end file. %s", config.get('baseball', 'end_file'))
             self.start_video_file(config.get('baseball', 'end_file'))
 
-    def cleanup(self):
-        logger.info("Cleaning up...")
+    def cleanup(self, graceful=True):
+        """Stop the ffmpeg processes. Safe to call several times.
+
+        graceful=False (from a signal handler) kills without waiting, as we
+        cannot yield to the gevent hub there."""
         self.force_end = True
-        if hasattr(self, 'stream_proc') and self.stream_proc and self.stream_proc.poll() is None:
-            self.stream_proc.kill()
-            logger.info("FFmpeg process terminated.")
-        if hasattr(self, 'backup_proc') and self.backup_proc and self.backup_proc.poll() is None:
-            self.backup_proc.kill()
-            logger.info("Backup FFmpeg process terminated.")
-        if self.logfile:
-            self.logfile.close()
+        if self.cleaned_up:
+            return
+        self.cleaned_up = True
+        logger.info("Cleaning up...")
+        for name, proc in (('FFmpeg', self.stream_proc), ('Backup FFmpeg', getattr(self, 'backup_proc', None))):
+            if graceful:
+                stopped = stop_process(proc, name)
+            else:
+                stopped = bool(proc and proc.poll() is None)
+                if stopped:
+                    proc.kill()
+            if stopped:
+                logger.info("%s process terminated.", name)
         if os.path.exists(os.path.join(WORKING_DIR, 'default.png')):
             shutil.copyfile(os.path.join(WORKING_DIR, 'default.png'), os.path.join(WORKING_DIR, 'overlay.png'))
+
 
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s', filename=LOGFILE, filemode='a')
@@ -1066,28 +1144,49 @@ def main():
             current_score = {}
         if current_score.get('game') and current_score.get('live_score_id') and current_score.get('youtube_video_id'):
             logger.info('Found game %s - starting stream', current_score.get('live_score_id'))
+            game = None
             try:
                 replay_mode = config.has_option('baseball', 'replay_mode') and config.get('baseball', 'replay_mode')
                 game = Game(current_score, mode=config.get('baseball', 'mode'), replay_mode=replay_mode)
 
                 def signal_handler(sig, frame):
                     logger.info("Signal received: %s", sig)
-                    game.cleanup()
+                    game.cleanup(graceful=False)
                     if game.logfile:
                         game.logfile.close()
                     os._exit(0)
                 signal.signal(signal.SIGINT, signal_handler)
                 signal.signal(signal.SIGTERM, signal_handler)
-                greenlet_loop_main = gevent.spawn(game.loop_main)
-                greenlet_loop_check_stream = gevent.spawn(game.loop_check_stream)
-                greenlet_loop_check_main_website = gevent.spawn(game.loop_check_main_website)
-                gevent.joinall([greenlet_loop_main, greenlet_loop_check_stream, greenlet_loop_check_main_website])
+                greenlets = [
+                    gevent.spawn(game.loop_main),
+                    gevent.spawn(game.loop_check_stream),
+                    gevent.spawn(game.loop_check_main_website),
+                ]
+                gevent.joinall(greenlets)
+                # an uncaught exception in a greenlet is only printed on stderr
+                # by gevent: put it in the log too
+                for greenlet in greenlets:
+                    if greenlet.exception is not None:
+                        logger.error('Greenlet %s crashed', greenlet, exc_info=greenlet.exc_info)
             except Exception:
                 logger.exception('Failed to start game, retrying in 60s')
                 time.sleep(60)
+            finally:
+                # safety net: never leave an ffmpeg streaming once the game is over
+                if game is not None:
+                    game.cleanup()
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    if game.logfile:
+                        game.logfile.close()
 
         time.sleep(60)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        # without this the reason of a crash only goes to stderr, not the log
+        logger.exception('Service crashed')
+        raise
